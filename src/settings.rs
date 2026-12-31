@@ -152,6 +152,7 @@ impl Settings {
     }
 
     /// Applies a configuration file's text on top of these settings.
+    /// On error, the settings are unchanged.
     pub fn apply_toml(&mut self, text: &str, path: Option<&Path>) -> Result<(), ConfigError> {
         let index = LineIndex::new(text);
         let err = |span: Option<std::ops::Range<usize>>, message: String| ConfigError {
@@ -166,8 +167,9 @@ impl Settings {
             }
             err(e.span(), message)
         })?;
+        let mut updated = self.clone();
         if let Some(f) = raw.fail_on {
-            self.fail_on = parse_fail_on(f.get_ref()).map_err(|m| err(Some(f.span()), m))?;
+            updated.fail_on = parse_fail_on(f.get_ref()).map_err(|m| err(Some(f.span()), m))?;
         }
         // Rule IDs match case-insensitively, so one file can name the same
         // rule twice with different spellings (`CSL2001` and `csl2001`).
@@ -192,12 +194,14 @@ impl Settings {
             seen.insert(rule.id, id.get_ref().clone());
             let level =
                 parse_level(level.get_ref(), rule.id).map_err(|m| err(Some(level.span()), m))?;
-            self.set_level(rule, level);
+            updated.set_level(rule, level);
         }
+        *self = updated;
         Ok(())
     }
 
     /// Reads and applies the configuration file at `path`.
+    /// On error, the settings are unchanged.
     pub fn apply_file(&mut self, path: &Path) -> Result<(), ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError {
             path: Some(path.to_path_buf()),
@@ -278,11 +282,56 @@ mod tests {
     }
 
     #[test]
-    fn unknown_rule_has_a_location_and_lists_known_rules() {
-        let e = apply("[rules]\nCSL1001 = \"off\"\nCSL9999 = \"off\"\n").unwrap_err();
-        assert_eq!(e.position, Some(Position { line: 3, column: 1 }));
+    fn unknown_rule_has_a_location_and_preserves_settings() {
+        let mut s = Settings::default();
+        let before = s.clone();
+        let path = Path::new(CONFIG_FILE_NAME);
+        let e = s
+            .apply_toml(
+                "fail-on = \"warning\"\n[rules]\nCSL1001 = \"off\"\nCSL9999 = \"error\"\n",
+                Some(path),
+            )
+            .unwrap_err();
+        assert_eq!(s, before);
+        assert_eq!(e.path.as_deref(), Some(path));
+        assert_eq!(e.position, Some(Position { line: 4, column: 1 }));
         assert!(e.message.contains("unknown rule `CSL9999`"));
         assert!(e.message.contains("CSL1001, CSL2001"));
+    }
+
+    #[test]
+    fn rejected_file_preserves_custom_settings_for_the_next_load() {
+        use std::io::Write;
+
+        let mut s = apply("fail-on = \"warning\"\n[rules]\nCSL1001 = \"warning\"\n").unwrap();
+        let before = s.clone();
+        let path = std::env::temp_dir().join(format!("csl-settings-{}.toml", std::process::id()));
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"fail-on = \"error\"\n[rules]\nCSL1001 = \"off\"\nCSL2001 = \"warn\"\n")
+            .unwrap();
+        let result = s.apply_file(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let e = result.unwrap_err();
+        assert_eq!(s, before);
+        assert_eq!(e.path.as_deref(), Some(path.as_path()));
+        assert_eq!(
+            e.position,
+            Some(Position {
+                line: 4,
+                column: 11
+            })
+        );
+        assert!(e.message.contains("invalid level `warn` for rule CSL2001"));
+
+        s.apply_toml("[rules]\nCSL2001 = \"error\"\n", None)
+            .unwrap();
+        assert_eq!(s.fail_on, Severity::Warning);
+        assert_eq!(s.level("CSL1001"), Some(RuleLevel::Warning));
+        assert_eq!(s.level("CSL2001"), Some(RuleLevel::Error));
+        s.apply_override("CSL2001=off").unwrap();
+        assert_eq!(s.level("CSL2001"), Some(RuleLevel::Off));
     }
 
     #[test]
@@ -310,7 +359,9 @@ mod tests {
             "[rules]\ncsl2001 = \"off\"\nCSL2001 = \"error\"\n",
             "[rules]\nCSL2001 = \"off\"\nCsl2001 = \"off\"\n",
         ] {
-            let e = apply(text).unwrap_err();
+            let mut s = Settings::default();
+            let e = s.apply_toml(text, None).unwrap_err();
+            assert_eq!(s, Settings::default(), "{text}");
             assert!(e.message.contains("duplicate rule"), "{text}: {e}");
             assert!(e.message.contains("CSL2001"), "{text}: {e}");
             // The diagnostic points at one of the two spellings, whichever
